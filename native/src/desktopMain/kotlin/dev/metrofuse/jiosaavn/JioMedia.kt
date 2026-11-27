@@ -15,40 +15,54 @@ internal object JioMedia {
     private val cdnUrl = Regex("https://(?:[A-Za-z0-9-]+\\.)*saavncdn\\.com/[A-Za-z0-9_./%?=&+~-]+", RegexOption.IGNORE_CASE)
     private val previewUrl = Regex("https://jiotunepreview\\.jio\\.com/[A-Za-z0-9_./%?=&+-]+")
     private val base64 = Regex("[A-Za-z0-9+/]+={0,2}")
+    private val whitespace = Regex("\\s")
+    private val httpPrefix = Regex("^http://", RegexOption.IGNORE_CASE)
     private val marker = Regex("_(12|48|96|160|320)\\.(mp3|mp4)(?=$|[?])", RegexOption.IGNORE_CASE)
+    private val desKey = SecretKeySpec("38346591".toByteArray(Charsets.US_ASCII), "DES")
+    private val base64Lookup =
+        IntArray(128) { -1 }.apply {
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".forEachIndexed { index, ch ->
+                this[ch.code] = index
+            }
+        }
 
     fun decrypt(encrypted: String?): String? {
-        val text = encrypted?.replace(Regex("\\s"), "") ?: return null
+        val text = encrypted?.replace(whitespace, "") ?: return null
         if (text.length !in 1..4096 || text.length % 4 != 0 || !base64.matches(text)) return null
         val plain =
             try {
                 val bytes = decodeBase64(text)
                 if (bytes.size % 8 != 0) return null
                 val cipher = Cipher.getInstance("DES/ECB/PKCS5Padding")
-                cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec("38346591".toByteArray(Charsets.US_ASCII), "DES"))
+                cipher.init(Cipher.DECRYPT_MODE, desKey)
                 cipher.doFinal(bytes)
             } catch (_: Exception) {
                 return null
             }
         if (plain.any { it.toInt() !in 32..126 }) return null
-        val url = String(plain, Charsets.US_ASCII).trim().replaceFirst(Regex("^http://", RegexOption.IGNORE_CASE), "https://")
+        val url = String(plain, Charsets.US_ASCII).trim().replaceFirst(httpPrefix, "https://")
         return url.takeIf(cdnUrl::matches)
     }
 
     // java.util.Base64 is unavailable on the host's minimum Android API 24.
     private fun decodeBase64(text: String): ByteArray {
-        val alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
-        val padding = text.takeLast(2).count { it == '=' }
+        val padding =
+            when {
+                text.endsWith("==") -> 2
+                text.endsWith("=") -> 1
+                else -> 0
+            }
         val bytes = ByteArray(text.length / 4 * 3 - padding)
         var written = 0
         for (offset in text.indices step 4) {
-            var word = 0
-            for (index in offset until offset + 4) {
-                word = (word shl 6) or if (text[index] == '=') 0 else alphabet.indexOf(text[index])
-            }
-            for (shift in listOf(16, 8, 0)) {
-                if (written < bytes.size) bytes[written++] = (word ushr shift).toByte()
-            }
+            val c0 = base64Lookup[text[offset].code]
+            val c1 = base64Lookup[text[offset + 1].code]
+            val c2 = if (text[offset + 2] == '=') 0 else base64Lookup[text[offset + 2].code]
+            val c3 = if (text[offset + 3] == '=') 0 else base64Lookup[text[offset + 3].code]
+            val word = (c0 shl 18) or (c1 shl 12) or (c2 shl 6) or c3
+            if (written < bytes.size) bytes[written++] = (word ushr 16).toByte()
+            if (written < bytes.size) bytes[written++] = (word ushr 8).toByte()
+            if (written < bytes.size) bytes[written++] = word.toByte()
         }
         return bytes
     }
@@ -80,7 +94,7 @@ internal object JioMedia {
                     codec = if (mp3) "mp3" else "mp4a.40.2",
                     bitrate = bitrate,
                     durationSeconds = track.duration.takeIf { it > 0 }?.div(1000),
-                    attributes = mapOf("provider" to "jiosaavn", "content" to "full song", "trackId" to track.id),
+                    attributes = mapOf("provider" to "jiosaavn", "content" to "full song", "trackId" to track.id, "resolvedMediaId" to track.id),
                 ),
         )
     }
@@ -99,7 +113,13 @@ internal object JioMedia {
                 StreamDescriptor(
                     StreamTransport.DIRECT,
                     url,
-                    attributes = mapOf("provider" to "jiosaavn", "content" to "public JioTune preview excerpt", "trackId" to track.id),
+                    attributes =
+                        mapOf(
+                            "provider" to "jiosaavn",
+                            "content" to "public JioTune preview excerpt",
+                            "trackId" to track.id,
+                            "resolvedMediaId" to track.id,
+                        ),
                 ),
         )
     }

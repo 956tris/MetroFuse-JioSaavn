@@ -98,12 +98,87 @@ export function fullSongStream(song, quality = {}) {
   const mp3 = match[2].toLowerCase() === 'mp3';
   return {stream:{transport:'DIRECT',locator,mimeType:mp3?'audio/mpeg':'audio/mp4',codec:mp3?'mp3':'mp4a.40.2',bitrate,
     ...(track.duration > 0 && {durationSeconds:Math.floor(track.duration/1000)}),
-    attributes:{provider:'jiosaavn',content:'full song',trackId:track.id}}};
+    attributes:{provider:'jiosaavn',content:'full song',trackId:track.id,resolvedMediaId:track.id}}};
 }
 
 export function resolveSongStream(song, quality = {}, previews = true) {
   const full = fullSongStream(song,quality);
   if (full.stream || quality.lossless || full.error?.code === 'QUALITY_UNAVAILABLE') return full;
   const preview = previewStream(song,previews);
-  return preview.stream ? preview : full;
+  return preview.stream ? {stream:{...preview.stream,attributes:{...preview.stream.attributes,resolvedMediaId:preview.stream.attributes.trackId}}} : full;
+}
+
+const NOISE_RE = /(?:\s*[-–—|]\s*|\s+)(?:official(?:\s+music)?\s+(?:audio|video)|lyric(?:s)?(?:\s+video)?|visuali[sz]er|(?:\d{4}\s+)?remaster(?:ed)?(?:\s+\d{4})?)\s*$/i;
+const FEAT_RE = /\b(?:feat\.?|ft\.?|featuring)\s+.*$/i;
+const RECORDING_VER_RE = /\b(live|remix|acoustic|instrumental|karaoke|cover|demo|mashup|radio\s+edit)\b/gi;
+const SPEED_VER_RE = /\b(sped\s*up|speed\s*up|slowed|nightcore)\b/i;
+
+function normalizeText(value) {
+  return String(value ?? '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, ' ').trim().replace(/\s+/g, ' ');
+}
+
+function cleanTitleText(value) {
+  return String(value ?? '')
+    .replace(/\(([^)]*)\)|\[([^]]*)]/g, (full, a, b) => {
+      const inner = a || b || '';
+      return (NOISE_RE.test(' ' + inner) || RECORDING_VER_RE.test(inner) || FEAT_RE.test(inner) || SPEED_VER_RE.test(inner)) ? ' ' : full;
+    })
+    .replace(NOISE_RE, ' ').replace(FEAT_RE, ' ').replace(/\s+/g, ' ').trim();
+}
+
+function versionsOf(title) {
+  const matches = [];
+  for (const m of String(title ?? '').matchAll(/\(([^)]*)\)|\[([^]]*)]/g)) {
+    for (const v of (m[0].match(RECORDING_VER_RE) ?? [])) matches.push(normalizeText(v));
+  }
+  return new Set(matches);
+}
+
+export function trackSearchQueries(meta) {
+  const title = cleanTitleText(meta?.title) || String(meta?.title ?? '').trim();
+  const primaryArtist = String(meta?.artist ?? '').split(/\s*(?:,|&|\b(?:feat\.?|ft\.?|featuring|and)\b)\s*/i)[0]?.trim() ?? '';
+  const first = [title, primaryArtist].filter(Boolean).join(' ');
+  const second = [String(meta?.title ?? '').trim(), String(meta?.artist ?? '').trim()].filter(Boolean).join(' ');
+  return [...new Set([first, second].filter(Boolean))].filter((q, i, arr) => arr.findIndex(x => x.toLowerCase() === q.toLowerCase()) === i).slice(0, 2);
+}
+
+export function matchSongCandidate(meta, candidates) {
+  const wantedTitle = normalizeText(cleanTitleText(meta?.title));
+  if (!wantedTitle) return null;
+  const wantedArtistTokens = new Set(normalizeText(meta?.artist).replace(/\b(?:feat|ft|featuring|and)\b/g, ' ').split(' ').filter(Boolean));
+  const wantedDuration = Number(meta?.durationMillis ?? 0);
+  const wantedVersions = versionsOf(meta?.title);
+  const versionedSource = SPEED_VER_RE.test(String(meta?.title ?? ''));
+  let best = null, bestScore = -1;
+  for (const raw of (candidates ?? [])) {
+    const song = parseSong(raw);
+    if (!song) continue;
+    const candTitle = normalizeText(cleanTitleText(song.title));
+    if (!candTitle) continue;
+    const exactTitle = wantedTitle === candTitle;
+    const candTokens = new Set(candTitle.split(' ').filter(Boolean));
+    const wantedTokens = new Set(wantedTitle.split(' ').filter(Boolean));
+    const titleCov = [...candTokens].filter(t => wantedTokens.has(t)).length / Math.max(1, candTokens.size);
+    const revTitleCov = [...wantedTokens].filter(t => candTokens.has(t)).length / Math.max(1, wantedTokens.size);
+    const candArtistTokens = new Set(normalizeText(song.artist).replace(/\b(?:feat|ft|featuring|and)\b/g, ' ').split(' ').filter(Boolean));
+    const artistCov = candArtistTokens.size ? [...candArtistTokens].filter(t => wantedArtistTokens.has(t)).length / candArtistTokens.size : 0;
+    const revArtistCov = wantedArtistTokens.size ? [...wantedArtistTokens].filter(t => candArtistTokens.has(t)).length / wantedArtistTokens.size : 0;
+    const artistMatches = artistCov >= 0.8 || revArtistCov >= 0.8;
+    if (wantedArtistTokens.size > 0 && !artistMatches) continue;
+    if (!exactTitle && !(titleCov >= 0.8 && revTitleCov >= 0.8 && artistMatches)) continue;
+    const candVersions = versionsOf(song.title);
+    if (wantedVersions.size !== candVersions.size || [...wantedVersions].some(v => !candVersions.has(v))) continue;
+    if (!versionedSource && SPEED_VER_RE.test(song.title)) continue;
+    if (wantedDuration > 0 && song.duration > 0 && !versionedSource) {
+      const diff = Math.abs(wantedDuration - song.duration);
+      if (diff > 45000 || (diff > 12000 && diff / wantedDuration > 0.25)) continue;
+    }
+    const base = exactTitle ? (artistMatches ? 400 : 350) : ((wantedTitle.includes(candTitle) || candTitle.includes(wantedTitle)) ? 300 : 200);
+    const durScore = wantedDuration > 0 && song.duration > 0 ? 30 - Math.min(30, Math.floor(Math.abs(wantedDuration - song.duration) / 1000)) : 0;
+    const playable = (raw.encrypted_media_url ?? raw.more_info?.encrypted_media_url) ? 50 : 0;
+    const score = base + durScore + playable;
+    if (score > bestScore) { bestScore = score; best = raw; }
+  }
+  return best;
 }

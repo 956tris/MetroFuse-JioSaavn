@@ -156,7 +156,8 @@ class JioSaavnTest {
             val audioStream = assertNotNull(audio.stream)
             assertEquals(locator.replace("_96", "_320"), audioStream.locator)
             assertTrue(audioStream.headers.isEmpty())
-            assertEquals(1, requests.count { "song.getDetails" in it.url })
+            // Search populated the song cache so metadata + audio resolve with zero song.getDetails calls.
+            assertEquals(0, requests.count { "song.getDetails" in it.url })
             val browse = JioBrowse(api)
             assertEquals("No Idea", assertNotNull(browse.album("album_1")).tracks.single().title)
             assertEquals("Don Toliver", assertNotNull(browse.artist("artist_1")).name)
@@ -169,12 +170,121 @@ class JioSaavnTest {
             assertNull(api.song(identity), "Turning routing off must not reuse a routed cached song")
             assertTrue("X-Real-IP" !in requests.last().headers)
             assertTrue("X-Forwarded-For" !in requests.last().headers)
+            assertEquals(1, requests.count { "song.getDetails" in it.url })
             settings.set("regionalCatalog", JsonPrimitive(true))
             assertNotNull(api.song(identity))
-            assertEquals(2, requests.count { "song.getDetails" in it.url })
+            assertEquals(1, requests.count { "song.getDetails" in it.url })
             api.clear()
             assertNotNull(api.song(identity))
-            assertEquals(3, requests.count { "song.getDetails" in it.url })
+            assertEquals(2, requests.count { "song.getDetails" in it.url })
+        }
+
+    @Test
+    fun directAudioResolveUsesTrackMetadataWithSingleSongSearchAndCachesResult() =
+        runTest {
+            val requests = mutableListOf<String>()
+            val fixture = song()
+            val remix =
+                Json.parseToJsonElement(
+                    """{"id":"remix_1","type":"song","title":"No Idea (Remix)","image":"https://fixture.invalid/150x150.jpg",
+                      "more_info":{"album":"HEAVEN OR HELL","duration":"153",
+                        "artistMap":{"primary_artists":[{"name":"Don Toliver"}]},"encrypted_media_url":"${encrypt(locator)}",
+                        "320kbps":true}}""",
+                ) as JsonObject
+            val network =
+                object : PluginNetwork {
+                    override suspend fun request(request: HttpRequest): HttpResponse {
+                        requests += request.url
+                        return if ("search.getResults" in request.url) {
+                            HttpResponse(200, emptyMap(), """{"results":[$remix,$fixture]}""")
+                        } else {
+                            HttpResponse(500, emptyMap(), "unexpected call")
+                        }
+                    }
+                }
+            val api = JioApi(network, Settings())
+            val trackConfig =
+                Json.parseToJsonElement(
+                    """{"track":{"title":"No Idea (Official Audio)","artist":"Don Toliver","album":"HEAVEN OR HELL","durationMillis":153000}}""",
+                ) as JsonObject
+            val query = AudioQuery(TrackIdentity("youtube:abc123"), "desktop", configuration = trackConfig)
+            val resolved = JioAudio(api).resolve(query)
+            val stream = assertNotNull(resolved.stream)
+            assertEquals(locator.replace("_96", "_320"), stream.locator)
+            assertEquals("jiosaavn:track:western_1", stream.attributes["resolvedMediaId"])
+            assertEquals(1, requests.size)
+            assertTrue("search.getResults" in requests.single())
+            assertFalse(requests.any { "song.getDetails" in it })
+
+            // Second call with identical metadata hits matchCache with 0 extra HTTP calls.
+            val cached = JioAudio(api).resolve(query)
+            assertEquals(stream.locator, cached.stream?.locator)
+            assertEquals(1, requests.size)
+
+            // Mismatched duration or artist safely returns NO_MATCH without picking remix.
+            val wrongConfig =
+                Json.parseToJsonElement(
+                    """{"track":{"title":"No Idea","artist":"Completely Different","durationMillis":153000}}""",
+                ) as JsonObject
+            val missed = JioAudio(api).resolve(AudioQuery(TrackIdentity("youtube:wrong"), "desktop", configuration = wrongConfig))
+            assertEquals("NO_MATCH", missed.error?.code)
+        }
+
+    @Test
+    fun searchShortCircuitsIsrcQueriesAndSkipsAutocompleteWhenSongsSucceed() =
+        runTest {
+            val requests = mutableListOf<String>()
+            val fixture = song()
+            val network =
+                object : PluginNetwork {
+                    override suspend fun request(request: HttpRequest): HttpResponse {
+                        requests += request.url
+                        return if ("search.getResults" in request.url) {
+                            HttpResponse(200, emptyMap(), """{"results":[$fixture]}""")
+                        } else {
+                            HttpResponse(503, emptyMap(), "")
+                        }
+                    }
+                }
+            val search = JioSearch(JioApi(network, Settings()))
+            assertTrue(search.search(SearchRequest("isrc:USAT21903756")).tracks.isEmpty())
+            assertEquals(0, requests.size)
+
+            val result = search.search(SearchRequest("No Idea Don Toliver"))
+            assertEquals("No Idea", result.tracks.single().title)
+            assertFalse(requests.any { "autocomplete.get" in it })
+        }
+
+    @Test
+    fun browseAndHomePrepopulateSongCacheForInstantAudioResolve() =
+        runTest {
+            val requests = mutableListOf<String>()
+            val fixture = song()
+            val network =
+                object : PluginNetwork {
+                    override suspend fun request(request: HttpRequest): HttpResponse {
+                        requests += request.url
+                        val body =
+                            when {
+                                "webapi.getLaunchData" in request.url ->
+                                    """{"modules":{"trending":{"source":"trending","title":"Trending","position":1}},"trending":[$fixture]}"""
+                                "playlist.getDetails" in request.url ->
+                                    """{"listid":"pl_1","listname":"Mix","list":[$fixture]}"""
+                                else ->
+                                    """{"songs":[]}"""
+                            }
+                        return HttpResponse(200, emptyMap(), body)
+                    }
+                }
+            val api = JioApi(network, Settings())
+            assertEquals(1, api.discover(HomeRequest("en-US", "US")).size)
+            assertNotNull(JioAudio(api).resolve(AudioQuery(identity, "desktop")).stream)
+            assertEquals(0, requests.count { "song.getDetails" in it })
+
+            api.clear()
+            assertNotNull(JioBrowse(api).playlist("pl_1"))
+            assertNotNull(JioAudio(api).resolve(AudioQuery(identity, "desktop")).stream)
+            assertEquals(0, requests.count { "song.getDetails" in it })
         }
 
     @Test
