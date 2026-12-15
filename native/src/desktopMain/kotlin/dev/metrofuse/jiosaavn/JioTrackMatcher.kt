@@ -51,10 +51,7 @@ internal object JioTrackMatcher {
         val artist: String,
         val album: String,
         val durationMs: Long,
-    ) {
-        val cacheKeySuffix: String
-            get() = "${normalize(title)}|${normalizeArtist(artist)}|${durationMs / 1000}"
-    }
+    )
 
     fun parse(json: JsonObject?): TrackMeta? {
         json ?: return null
@@ -88,89 +85,79 @@ internal object JioTrackMatcher {
     fun bestMatch(
         meta: TrackMeta,
         candidates: List<JsonObject>,
-    ): JsonObject? =
-        candidates
-            .mapNotNull { raw ->
-                score(meta, raw)?.let { points -> raw to points }
-            }.maxByOrNull { it.second }
-            ?.first
+    ): JsonObject? {
+        if (candidates.isEmpty()) return null
+        val credit = titleArtistCredit(meta.title)
+        val wanted = MatchCriteria(
+            titleVariants(credit?.title ?: meta.title).associateWith { it.tokens() },
+            normalizeArtist(meta.artist).tokens(),
+            credit?.artist?.let(::normalizeArtist)?.tokens().orEmpty(),
+            versions(meta.title),
+            speedVersion.containsMatchIn(meta.title),
+            meta.durationMs,
+            meta.album.takeIf(String::isNotBlank)?.let(::normalize),
+        )
+        return candidates.asSequence()
+            .mapNotNull { raw -> score(wanted, raw)?.let { points -> raw to points } }
+            .maxByOrNull { it.second }?.first
+    }
+
+    private data class MatchCriteria(
+        val titles: Map<String, Set<String>>,
+        val artists: Set<String>,
+        val creditArtists: Set<String>,
+        val versions: Set<String>,
+        val speedVersion: Boolean,
+        val durationMs: Long,
+        val album: String?,
+    )
 
     private fun score(
-        meta: TrackMeta,
+        wanted: MatchCriteria,
         raw: JsonObject,
     ): Int? {
         val candidate = JioCatalog.song(raw) ?: return null
-        val titleCredit = titleArtistCredit(meta.title)
-        val wantedTitles = titleVariants(titleCredit?.title ?: meta.title)
         val candidateTitles = titleVariants(candidate.title)
-        if (wantedTitles.isEmpty() || candidateTitles.isEmpty()) return null
-        val titlePairs = wantedTitles.flatMap { w -> candidateTitles.map { c -> w to c } }
-        val exactTitle = titlePairs.any { (w, c) -> w == c }
-        val titleContained = titlePairs.any { (w, c) -> w.contains(c) || c.contains(w) }
-        val titleCoverageMatches =
-            titlePairs.any { (w, c) ->
-                val wantedTokens = w.tokens()
-                val candidateTokens = c.tokens()
-                wantedTokens.isNotEmpty() &&
-                    candidateTokens.isNotEmpty() &&
-                    candidateTokens.count(wantedTokens::contains).toDouble() / candidateTokens.size >= MIN_TOKEN_COVERAGE &&
-                    wantedTokens.count(candidateTokens::contains).toDouble() / wantedTokens.size >= MIN_TOKEN_COVERAGE
+        if (wanted.titles.isEmpty() || candidateTitles.isEmpty()) return null
+        val exactTitle = candidateTitles.any(wanted.titles::containsKey)
+        if (!exactTitle && candidateTitles.none { title ->
+                val tokens = title.tokens()
+                wanted.titles.values.any { covers(tokens, it) && covers(it, tokens) }
             }
+        ) return null
 
-        val wantedArtistTokens = normalizeArtist(meta.artist).tokens()
-        val creditArtistTokens = titleCredit?.artist?.let(::normalizeArtist)?.tokens().orEmpty()
-        val candidateArtistTokens = normalizeArtist(candidate.artist).tokens()
+        val wantedArtists = wanted.creditArtists.ifEmpty { wanted.artists }
+        val candidateArtists = normalizeArtist(candidate.artist).tokens()
+        val artistMatches = covers(candidateArtists, wantedArtists) || covers(wantedArtists, candidateArtists)
+        if ((!exactTitle || wantedArtists.isNotEmpty()) && !artistMatches) return null
 
-        fun matchesArtist(wanted: Set<String>): Boolean {
-            if (wanted.isEmpty() || candidateArtistTokens.isEmpty()) return false
-            val coverage = candidateArtistTokens.count(wanted::contains).toDouble() / candidateArtistTokens.size
-            val reverseCoverage = wanted.count(candidateArtistTokens::contains).toDouble() / wanted.size
-            return coverage >= MIN_TOKEN_COVERAGE || reverseCoverage >= MIN_TOKEN_COVERAGE
-        }
+        if (wanted.versions != versions(candidate.title)) return null
+        val candidateSpeedVersion = speedVersion.containsMatchIn(candidate.title)
+        if (!wanted.speedVersion && candidateSpeedVersion) return null
 
-        val artistMatches =
-            if (creditArtistTokens.isNotEmpty()) {
-                matchesArtist(creditArtistTokens)
-            } else {
-                matchesArtist(wantedArtistTokens)
-            }
-        if ((wantedArtistTokens.isNotEmpty() || creditArtistTokens.isNotEmpty()) && !artistMatches) return null
-        if (!(exactTitle || (titleCoverageMatches && artistMatches))) return null
-
-        val versionedSource = speedVersion.containsMatchIn(meta.title)
-        if (versions(meta.title) != versions(candidate.title)) return null
-        if (!versionedSource && speedVersion.containsMatchIn(candidate.title)) return null
-
-        if (meta.durationMs > 0 && candidate.duration > 0 && !versionedSource) {
-            val difference = abs(meta.durationMs - candidate.duration)
-            val ratio = difference.toDouble() / meta.durationMs.coerceAtLeast(1L)
-            if (difference > MAX_DURATION_DIFFERENCE_MS || (difference > 12_000 && ratio > MAX_DURATION_DIFFERENCE_RATIO)) {
-                return null
-            }
-        }
+        val difference = if (wanted.durationMs > 0 && candidate.duration > 0) abs(wanted.durationMs - candidate.duration) else null
+        if (difference != null && !wanted.speedVersion &&
+            (difference > MAX_DURATION_DIFFERENCE_MS ||
+                (difference > 12_000 && difference.toDouble() / wanted.durationMs > MAX_DURATION_DIFFERENCE_RATIO))
+        ) return null
 
         val base =
             when {
                 exactTitle && artistMatches -> 400
                 exactTitle -> 350
-                titleContained && artistMatches -> 300
-                titleContained -> 250
+                candidateTitles.any { c -> wanted.titles.keys.any { w -> w.contains(c) || c.contains(w) } } -> 300
                 else -> 200
             }
-        val durationScore =
-            if (meta.durationMs > 0 && candidate.duration > 0) {
-                30 - (abs(meta.durationMs - candidate.duration) / 1000).coerceAtMost(30).toInt()
-            } else {
-                0
-            }
-        val albumBonus =
-            if (meta.album.isNotBlank() && normalize(meta.album) == normalize(candidate.album)) 10 else 0
-        val hasEncrypted =
-            !(raw.text("encrypted_media_url") ?: raw.obj("more_info").text("encrypted_media_url")).isNullOrBlank()
-        val playableBonus = if (hasEncrypted) 50 else 0
-        val speedScore = if (versionedSource && !speedVersion.containsMatchIn(candidate.title)) -80 else 0
+        val durationScore = difference?.let { 30 - (it / 1000).coerceAtMost(30).toInt() } ?: 0
+        val albumBonus = if (wanted.album != null && wanted.album == normalize(candidate.album)) 10 else 0
+        val playable = !(raw.text("encrypted_media_url") ?: raw.obj("more_info").text("encrypted_media_url")).isNullOrBlank()
+        val playableBonus = if (playable) 50 else 0
+        val speedScore = if (wanted.speedVersion && !candidateSpeedVersion) -80 else 0
         return base + durationScore + albumBonus + playableBonus + speedScore
     }
+
+    private fun covers(tokens: Set<String>, wanted: Set<String>): Boolean =
+        tokens.isNotEmpty() && wanted.isNotEmpty() && tokens.count(wanted::contains).toDouble() / tokens.size >= MIN_TOKEN_COVERAGE
 
     private data class ArtistCredit(
         val artist: String,
@@ -212,8 +199,10 @@ internal object JioTrackMatcher {
 
     private fun titleVariants(value: String): Set<String> {
         val variants = linkedSetOf(normalizeTitle(value))
-        val parts = titleSeparator.split(value).map(::normalizeTitle).filter(String::isNotBlank)
-        if (parts.size == 2 && differentScripts(parts[0], parts[1])) variants.addAll(parts)
+        if (titleSeparator.containsMatchIn(value)) {
+            val parts = titleSeparator.split(value).map(::normalizeTitle).filter(String::isNotBlank)
+            if (parts.size == 2 && differentScripts(parts[0], parts[1])) variants.addAll(parts)
+        }
         for (translation in bracketedText.findAll(value)) {
             val text = translation.groupValues.drop(1).firstOrNull(String::isNotBlank).orEmpty()
             val base = normalizeTitle(value.replaceRange(translation.range, " "))

@@ -1,7 +1,6 @@
 // Metrolist Project (C) 2026, GPL-3.0. See SOURCE.
 package dev.metrofuse.jiosaavn
 
-import dev.metrofuse.api.AUDIO_TRACK_METADATA
 import dev.metrofuse.api.AudioCapabilities
 import dev.metrofuse.api.AudioQuery
 import dev.metrofuse.api.AudioResult
@@ -25,8 +24,14 @@ import dev.metrofuse.api.SearchResult
 import dev.metrofuse.api.StreamTransport
 import dev.metrofuse.api.TrackIdentity
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.selects.select
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -65,13 +70,76 @@ internal suspend fun <T> available(block: suspend () -> T): Result<T> =
         Result.failure(e)
     }
 
+// Older API 1.1.0 SDK builds do not export the capability constant.
+private const val AUDIO_TRACK_METADATA = "audio:track-metadata"
+private const val SONG_CACHE_TTL_MS = 15 * 60_000L
+
+private class SongLookup<Key : Any>(private val limit: Int) {
+    private data class Entry(val value: JsonObject, val expiresAt: Long)
+
+    private val entries = LinkedHashMap<Key, Entry>(64, 0.75f, true)
+    private val pending = mutableMapOf<Key, CompletableDeferred<JsonObject?>>()
+
+    @Synchronized
+    fun remember(key: Key, value: JsonObject) {
+        entries[key] = Entry(value, System.currentTimeMillis() + SONG_CACHE_TTL_MS)
+        if (entries.size > limit) entries.remove(entries.keys.first())
+    }
+
+    suspend fun get(key: Key, load: suspend () -> JsonObject?): JsonObject? {
+        while (true) {
+            val (request, owner) = synchronized(this) {
+                entries[key]?.let {
+                    if (it.expiresAt > System.currentTimeMillis()) return it.value
+                    entries.remove(key)
+                }
+                val existing = pending[key]
+                if (existing != null) existing to false
+                else CompletableDeferred<JsonObject?>().also { pending[key] = it } to true
+            }
+            if (!owner) {
+                try {
+                    return request.await()
+                } catch (_: CancellationException) {
+                    // A cancelled caller must not cancel a different playback still waiting on the lookup.
+                    currentCoroutineContext().ensureActive()
+                    continue
+                }
+            }
+            try {
+                val value = load()
+                synchronized(this) {
+                    if (pending[key] === request) {
+                        pending.remove(key)
+                        if (value != null) remember(key, value)
+                    }
+                }
+                request.complete(value)
+                return value
+            } catch (error: Throwable) {
+                synchronized(this) {
+                    if (pending[key] === request) pending.remove(key)
+                }
+                request.completeExceptionally(error)
+                throw error
+            }
+        }
+    }
+
+    @Synchronized
+    fun clear() {
+        entries.clear()
+        pending.clear()
+    }
+}
+
 internal class JioApi(
     private val network: PluginNetwork,
     private val settings: PluginSettings,
 ) {
     private val routingIp = "103.57.226.${Random.nextInt(1, 255)}"
-    private val cache = LinkedHashMap<String, Pair<Long, JsonObject>>(64, 0.75f, true)
-    private val matchCache = LinkedHashMap<String, Pair<Long, JsonObject>>(64, 0.75f, true)
+    private val songs = SongLookup<Pair<Boolean, String>>(512)
+    private val matches = SongLookup<Pair<Boolean, JioTrackMatcher.TrackMeta>>(256)
 
     fun enabled(key: String): Boolean = (settings.values.value[key] as? JsonPrimitive)?.booleanOrNull == true
 
@@ -109,21 +177,10 @@ internal class JioApi(
         }
     }
 
-    fun hasMedia(value: JsonObject): Boolean =
-        !(value.text("encrypted_media_url") ?: value.obj("more_info").text("encrypted_media_url")).isNullOrBlank()
-
-    fun remember(
-        value: JsonObject,
-        regionalCatalog: Boolean,
-    ) {
-        val track = JioCatalog.song(value) ?: return
-        if (!hasMedia(value)) return
-        val id = track.extras["jiosaavn"] ?: return
-        val key = "$regionalCatalog:$id"
-        synchronized(cache) {
-            cache[key] = (System.currentTimeMillis() + SONG_CACHE_TTL_MS) to value
-            while (cache.size > MAX_SONG_CACHE_ENTRIES) cache.remove(cache.keys.first())
-        }
+    private fun remember(value: JsonObject, regionalCatalog: Boolean) {
+        if ((value.text("encrypted_media_url") ?: value.obj("more_info").text("encrypted_media_url")).isNullOrBlank()) return
+        val id = JioCatalog.songId(value) ?: return
+        songs.remember(regionalCatalog to id, value)
     }
 
     fun rememberAll(
@@ -159,75 +216,66 @@ internal class JioApi(
         return listOfNotNull(JioHome.shelf("Trending songs", items)).ifEmpty { error("JioSaavn returned no Home shelves") }
     }
 
-    suspend fun song(identity: TrackIdentity): JsonObject? {
-        val id = JioCatalog.id(identity) ?: return null
+    suspend fun song(identity: TrackIdentity): JsonObject? =
+        JioCatalog.id(identity)?.let { song(it) }
+
+    suspend fun song(id: String): JsonObject? {
         val regionalCatalog = enabled("regionalCatalog")
-        val key = "$regionalCatalog:$id"
-        synchronized(cache) { cache[key]?.takeIf { it.first > System.currentTimeMillis() }?.let { return it.second } }
-        val song =
+        return songs.get(regionalCatalog to id) {
             call("song.getDetails", mapOf("pids" to id), regionalCatalog, timeoutMs = 10000)["songs"]
                 .objects()
-                .firstOrNull { it.text("id") == id && JioCatalog.song(it) != null } ?: return null
-        synchronized(cache) {
-            cache[key] = (System.currentTimeMillis() + SONG_CACHE_TTL_MS) to song
-            while (cache.size > MAX_SONG_CACHE_ENTRIES) cache.remove(cache.keys.first())
+                .firstOrNull { JioCatalog.songId(it) == id }
         }
-        return song
-    }
-
-    suspend fun searchSongs(
-        query: String,
-        limit: Int = 8,
-        regionalCatalog: Boolean = enabled("regionalCatalog"),
-        timeoutMs: Long = 4500,
-    ): List<JsonObject> {
-        val data =
-            call(
-                "search.getResults",
-                mapOf("q" to query, "n" to limit.toString(), "p" to "1"),
-                regionalCatalog = regionalCatalog,
-                timeoutMs = timeoutMs,
-            )
-        val songs = data["results"].objects()
-        rememberAll(data["results"], regionalCatalog)
-        return songs
     }
 
     suspend fun matchSong(track: JsonObject): JsonObject? {
         val meta = JioTrackMatcher.parse(track) ?: return null
         val regionalCatalog = enabled("regionalCatalog")
-        val cacheKey = "$regionalCatalog:${meta.cacheKeySuffix}"
-        val now = System.currentTimeMillis()
-        synchronized(matchCache) {
-            matchCache[cacheKey]?.takeIf { it.first > now }?.let { return it.second }
-        }
-        for (query in JioTrackMatcher.searchQueries(meta)) {
-            val candidates = searchSongs(query, limit = 8, regionalCatalog = regionalCatalog)
-            val matched = JioTrackMatcher.bestMatch(meta, candidates)
-            if (matched != null) {
-                remember(matched, regionalCatalog)
-                synchronized(matchCache) {
-                    matchCache[cacheKey] = (System.currentTimeMillis() + SONG_CACHE_TTL_MS) to matched
-                    while (matchCache.size > MAX_MATCH_CACHE_ENTRIES) matchCache.remove(matchCache.keys.first())
-                }
-                return matched
+        return matches.get(regionalCatalog to meta) {
+            val queries = JioTrackMatcher.searchQueries(meta)
+            suspend fun find(query: String): JsonObject? {
+                val candidates = call(
+                    "search.getResults",
+                    mapOf("q" to query, "n" to "8", "p" to "1"),
+                    regionalCatalog,
+                    timeoutMs = 4500,
+                )["results"].objects()
+                return JioTrackMatcher.bestMatch(meta, candidates)
             }
+
+            val primaryQuery = queries.firstOrNull() ?: return@get null
+            val fallbackQuery = queries.getOrNull(1)
+            val matched = if (fallbackQuery == null) {
+                find(primaryQuery)
+            } else coroutineScope {
+                val primary = async(start = CoroutineStart.UNDISPATCHED) { available { find(primaryQuery) } }
+                if (primary.isCompleted) primary.await().getOrNull()?.let { return@coroutineScope it }
+                val fallback = async { available { find(fallbackQuery) } }
+                val (finished, other) = select<Pair<Result<JsonObject?>, Deferred<Result<JsonObject?>>>> {
+                    primary.onAwait { it to fallback }
+                    fallback.onAwait { it to primary }
+                }
+                finished.getOrNull()?.let {
+                    other.cancel()
+                    return@coroutineScope it
+                }
+                other.await().getOrNull() ?: run {
+                    // Keep upstream failures distinct from a completed search with no match.
+                    primary.await().getOrThrow()
+                    fallback.await().getOrThrow()
+                }
+            }
+            if (matched != null) remember(matched, regionalCatalog)
+            matched
         }
-        return null
     }
 
     fun clear() {
-        synchronized(cache) { cache.clear() }
-        synchronized(matchCache) { matchCache.clear() }
+        songs.clear()
+        matches.clear()
     }
 
     private fun encode(value: String): String = URLEncoder.encode(value, Charsets.UTF_8.name())
-
-    private companion object {
-        const val SONG_CACHE_TTL_MS = 15 * 60_000L
-        const val MAX_SONG_CACHE_ENTRIES = 512
-        const val MAX_MATCH_CACHE_ENTRIES = 256
-    }
 }
 
 internal class JioSearch(
@@ -335,12 +383,21 @@ internal class JioAudio(
     override val capabilities = AudioCapabilities(setOf(StreamTransport.DIRECT), requirements = setOf(AUDIO_TRACK_METADATA))
 
     override suspend fun resolve(request: AudioQuery): AudioResult {
+        val id = JioCatalog.id(request.identity)
+        val trackMeta = request.configuration["track"] as? JsonObject
+        if (id == null && trackMeta == null) return AudioResult(error = ProviderError("IDENTITY_REQUIRED"))
+        JioMedia.unsupportedQuality(request.quality)?.let { return it }
+
         val previews = api.enabled("previewEnabled")
-        if (JioCatalog.id(request.identity) != null) {
-            return JioMedia.resolve(api.song(request.identity), request.quality, previews)
-        }
-        val trackMeta = request.configuration["track"] as? JsonObject ?: return AudioResult(error = ProviderError("IDENTITY_REQUIRED"))
-        val matched = api.matchSong(trackMeta) ?: return AudioResult(error = ProviderError("NO_MATCH"))
-        return JioMedia.resolve(matched, request.quality, previews)
+        if (id != null) return JioMedia.resolve(api.song(id), request.quality, previews)
+
+        val matched = api.matchSong(requireNotNull(trackMeta)) ?: return AudioResult(error = ProviderError("NO_MATCH"))
+        val audio = JioMedia.resolve(matched, request.quality, previews)
+        if (audio.error?.code != "STREAM_UNAVAILABLE") return audio
+
+        // Some search results contain a track ID but omit its media locator.
+        val matchedId = JioCatalog.songId(matched) ?: return audio
+        val details = api.song(matchedId) ?: return audio
+        return JioMedia.resolve(details, request.quality, previews)
     }
 }

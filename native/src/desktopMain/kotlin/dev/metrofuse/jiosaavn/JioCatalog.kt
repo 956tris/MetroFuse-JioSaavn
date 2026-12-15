@@ -30,11 +30,23 @@ internal object JioCatalog {
         (identity.identifiers["jiosaavn"] ?: identity.canonicalId.takeIf { it.startsWith(PREFIX) }?.removePrefix(PREFIX))
             ?.takeIf(identifier::matches)
 
+    fun trackId(id: String): String = PREFIX + id
+
+    fun songId(value: JsonObject): String? {
+        if (value.text("type")?.let { it != "song" } == true) return null
+        if ((value.text("title") ?: value.text("song")).isNullOrBlank()) return null
+        return value.text("id")?.takeIf(identifier::matches)
+    }
+
+    fun durationMillis(value: JsonObject, more: JsonObject): Long {
+        val seconds = (value.text("duration") ?: more.text("duration"))?.toDoubleOrNull()
+        return seconds?.takeIf { it.isFinite() && it > 0 && it < Long.MAX_VALUE / 1000 }?.let { (it * 1000 + 0.5).toLong() } ?: 0
+    }
+
     fun song(value: JsonObject?): Track? {
         value ?: return null
-        if (value.text("type")?.let { it != "song" } == true) return null
-        val id = value.text("id")?.takeIf(identifier::matches) ?: return null
-        val title = decode(value.text("title") ?: value.text("song")).takeIf(String::isNotBlank) ?: return null
+        val id = songId(value) ?: return null
+        val title = decode(value.text("title") ?: value.text("song"))
         val more = value.obj("more_info")
         val names =
             value.text("primary_artists")?.split(',') ?: more.obj("artistMap")["primary_artists"].objects().mapNotNull { it.text("name") }
@@ -49,14 +61,12 @@ internal object JioCatalog {
                     .joinToString(", ")
             }
         val albumId = value.text("albumid") ?: more.text("album_id").orEmpty()
-        val seconds = (value.text("duration") ?: more.text("duration"))?.toDoubleOrNull()
-        val duration = seconds?.takeIf { it.isFinite() && it > 0 && it < Long.MAX_VALUE / 1000 }?.let { (it * 1000 + 0.5).toLong() } ?: 0
         return Track(
-            id = PREFIX + id,
+            id = trackId(id),
             title = title,
             artist = artist,
             album = decode(value.text("album") ?: more.text("album")),
-            duration = duration,
+            duration = durationMillis(value, more),
             artwork = value.text("image").orEmpty().replace("150x150", "500x500"),
             extras =
                 mapOf("jiosaavn" to id, "jiosaavnAlbumId" to albumId) + if (albumId.isEmpty()) emptyMap() else mapOf("albumId" to albumId),

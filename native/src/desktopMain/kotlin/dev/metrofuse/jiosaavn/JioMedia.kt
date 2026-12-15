@@ -18,6 +18,7 @@ internal object JioMedia {
     private val whitespace = Regex("\\s")
     private val httpPrefix = Regex("^http://", RegexOption.IGNORE_CASE)
     private val marker = Regex("_(12|48|96|160|320)\\.(mp3|mp4)(?=$|[?])", RegexOption.IGNORE_CASE)
+    private val bitrates = intArrayOf(320000, 160000, 96000, 48000, 12000)
     private val desKey = SecretKeySpec("38346591".toByteArray(Charsets.US_ASCII), "DES")
     private val base64Lookup =
         IntArray(128) { -1 }.apply {
@@ -67,22 +68,35 @@ internal object JioMedia {
         return bytes
     }
 
+    fun unsupportedQuality(quality: QualityPreference): AudioResult? = when {
+        quality.lossless -> error("LOSSLESS_UNAVAILABLE")
+        (quality.maxBitrate ?: Int.MAX_VALUE) < bitrates.last() -> error("QUALITY_UNAVAILABLE")
+        else -> null
+    }
+
     fun full(
         song: JsonObject?,
         quality: QualityPreference,
     ): AudioResult {
-        val track = JioCatalog.song(song) ?: return error("TRACK_UNAVAILABLE")
-        if (quality.lossless) return error("LOSSLESS_UNAVAILABLE")
-        val more = requireNotNull(song).obj("more_info")
+        val id = song?.let(JioCatalog::songId) ?: return error("TRACK_UNAVAILABLE")
+        val more = song.obj("more_info")
+        return full(song, more, JioCatalog.trackId(id), quality)
+    }
+
+    private fun full(
+        song: JsonObject,
+        more: JsonObject,
+        trackId: String,
+        quality: QualityPreference,
+    ): AudioResult {
+        unsupportedQuality(quality)?.let { return it }
         val encrypted = song.text("encrypted_media_url") ?: more.text("encrypted_media_url") ?: return error("STREAM_UNAVAILABLE")
         val base = decrypt(encrypted) ?: return error("STREAM_DECODE_FAILED")
         val match = marker.find(base) ?: return error("STREAM_FORMAT_UNAVAILABLE")
         val has320 = (song.text("320kbps") ?: more.text("320kbps")).equals("true", ignoreCase = true)
         val preferred = if (quality.preset == QualityPreset.LOW) 96000 else 320000
         val ceiling = quality.maxBitrate?.coerceAtMost(preferred) ?: preferred
-        val bitrate =
-            listOf(320000, 160000, 96000, 48000, 12000).firstOrNull { it <= ceiling && (it != 320000 || has320) }
-                ?: return error("QUALITY_UNAVAILABLE")
+        val bitrate = bitrates.first { it <= ceiling && (it != 320000 || has320) }
         val mp3 = match.groupValues[2].equals("mp3", ignoreCase = true)
         val extension = if (mp3) "mp3" else "mp4"
         return AudioResult(
@@ -93,8 +107,8 @@ internal object JioMedia {
                     mimeType = if (mp3) "audio/mpeg" else "audio/mp4",
                     codec = if (mp3) "mp3" else "mp4a.40.2",
                     bitrate = bitrate,
-                    durationSeconds = track.duration.takeIf { it > 0 }?.div(1000),
-                    attributes = mapOf("provider" to "jiosaavn", "content" to "full song", "trackId" to track.id, "resolvedMediaId" to track.id),
+                    durationSeconds = JioCatalog.durationMillis(song, more).takeIf { it > 0 }?.div(1000),
+                    attributes = mapOf("provider" to "jiosaavn", "content" to "full song", "trackId" to trackId, "resolvedMediaId" to trackId),
                 ),
         )
     }
@@ -104,10 +118,12 @@ internal object JioMedia {
         quality: QualityPreference,
         previews: Boolean,
     ): AudioResult {
-        val full = full(song, quality)
+        val id = song?.let(JioCatalog::songId) ?: return error("TRACK_UNAVAILABLE")
+        val trackId = JioCatalog.trackId(id)
+        val more = song.obj("more_info")
+        val full = full(song, more, trackId, quality)
         if (full.stream != null || quality.lossless || full.error?.code == "QUALITY_UNAVAILABLE" || !previews) return full
-        val track = JioCatalog.song(song) ?: return full
-        val url = song?.obj("more_info")?.text("vlink")?.takeIf(previewUrl::matches) ?: return full
+        val url = more.text("vlink")?.takeIf(previewUrl::matches) ?: return full
         return AudioResult(
             stream =
                 StreamDescriptor(
@@ -117,8 +133,8 @@ internal object JioMedia {
                         mapOf(
                             "provider" to "jiosaavn",
                             "content" to "public JioTune preview excerpt",
-                            "trackId" to track.id,
-                            "resolvedMediaId" to track.id,
+                            "trackId" to trackId,
+                            "resolvedMediaId" to trackId,
                         ),
                 ),
         )

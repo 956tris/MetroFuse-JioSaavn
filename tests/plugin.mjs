@@ -63,3 +63,37 @@ test('Home discovery and fallback search', async () => {
     globalThis.plugin.dispose();
   }
 });
+
+test('cold full audio uses one lookup and skips preview settings', async () => {
+  const settings = [];
+  const calls = [];
+  let resolveAudio;
+  const song = {id:'cold_1',title:'Fixture',subtitle:'Public artist',more_info:{
+    duration:'153',
+    encrypted_media_url:'ID2ieOjCrwfgWvL5sXl4B1ImC5QfbsDyLua0iHl+uHMw7bp0GUZ3iYPzFaL/aK97',
+    '320kbps':true
+  }};
+  await globalThis.plugin.init({
+    settings:{get:async key => { settings.push(key); return true; }},
+    home() {}, search() {}, metadataSource() {}, catalog() {},
+    audioSource: (_, __, handler) => { resolveAudio = handler; },
+    http: async request => {
+      const url = new URL(request.url);
+      calls.push(url.searchParams.get('__call'));
+      assert.equal(url.searchParams.get('pids'),'cold_1');
+      return {status:200,body:JSON.stringify({songs:[song]})};
+    }
+  });
+  try {
+    const result = await resolveAudio({
+      identity:{canonicalId:'jiosaavn:track:cold_1'},
+      quality:{maxBitrate:48000}
+    });
+    assert.equal(result.stream.locator,'https://aac.saavncdn.com/123/fixture_48.mp4');
+    assert.equal(result.stream.bitrate,48000);
+    assert.deepEqual(calls,['song.getDetails']);
+    assert.deepEqual(settings,['regionalCatalog']);
+  } finally {
+    globalThis.plugin.dispose();
+  }
+});

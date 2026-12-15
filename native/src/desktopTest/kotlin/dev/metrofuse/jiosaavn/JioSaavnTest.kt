@@ -13,6 +13,9 @@ import dev.metrofuse.api.QualityPreference
 import dev.metrofuse.api.QualityPreset
 import dev.metrofuse.api.SearchRequest
 import dev.metrofuse.api.TrackIdentity
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
@@ -229,6 +232,108 @@ class JioSaavnTest {
             val missed = JioAudio(api).resolve(AudioQuery(TrackIdentity("youtube:wrong"), "desktop", configuration = wrongConfig))
             assertEquals("NO_MATCH", missed.error?.code)
         }
+
+    @Test
+    @OptIn(ExperimentalCoroutinesApi::class)
+    fun coldNativeAudioUsesOneRequestForEveryBitrate() = runTest {
+        val fixture = song()
+        for (bitrate in listOf(320000, 160000, 96000, 48000, 12000)) {
+            val requests = mutableListOf<HttpRequest>()
+            val network = object : PluginNetwork {
+                override suspend fun request(request: HttpRequest): HttpResponse {
+                    requests += request
+                    delay(80)
+                    return HttpResponse(200, emptyMap(), """{"songs":[$fixture]}""")
+                }
+            }
+            val audio = JioAudio(JioApi(network, Settings()))
+            assertEquals("LOSSLESS_UNAVAILABLE", audio.resolve(AudioQuery(identity, "android", QualityPreference(lossless = true))).error?.code)
+            assertEquals("QUALITY_UNAVAILABLE", audio.resolve(AudioQuery(identity, "android", QualityPreference(maxBitrate = 1000))).error?.code)
+            assertTrue(requests.isEmpty())
+
+            val start = testScheduler.currentTime
+            val result = audio.resolve(AudioQuery(identity, "android", QualityPreference(maxBitrate = bitrate)))
+            assertEquals(bitrate, result.stream?.bitrate)
+            assertEquals(locator.replace("_96", "_${bitrate / 1000}"), result.stream?.locator)
+            assertTrue("song.getDetails" in requests.single().url)
+            assertEquals(80L, testScheduler.currentTime - start)
+        }
+    }
+
+    @Test
+    @OptIn(ExperimentalCoroutinesApi::class)
+    fun coldForeignAudioUsesFastMatchingSearchAndCancelsSlowSearch() = runTest {
+        val fixture = song()
+        val requests = mutableListOf<String>()
+        var slowSearchFinished = false
+        val network = object : PluginNetwork {
+            override suspend fun request(request: HttpRequest): HttpResponse {
+                requests += request.url
+                if ("Official" !in request.url) {
+                    try {
+                        delay(1200)
+                        return HttpResponse(200, emptyMap(), """{"results":[]}""")
+                    } finally {
+                        slowSearchFinished = true
+                    }
+                }
+                delay(80)
+                return HttpResponse(200, emptyMap(), """{"results":[$fixture]}""")
+            }
+        }
+        val track = JsonObject(mapOf("title" to JsonPrimitive("No Idea (Official Audio)"), "artist" to JsonPrimitive("Don Toliver")))
+        val query = AudioQuery(TrackIdentity("youtube:foreign"), "desktop", configuration = JsonObject(mapOf("track" to track)))
+        val stream = assertNotNull(JioAudio(JioApi(network, Settings())).resolve(query).stream)
+        assertEquals(locator.replace("_96", "_320"), stream.locator)
+        assertEquals(80L, testScheduler.currentTime)
+        assertTrue(slowSearchFinished)
+        assertEquals(2, requests.size)
+        assertTrue(requests.all { "search.getResults" in it })
+    }
+
+    @Test
+    fun simultaneousColdMetadataAndPlaybackShareOneSongLookup() = runTest {
+        var requests = 0
+        val fixture = song()
+        val network = object : PluginNetwork {
+            override suspend fun request(request: HttpRequest): HttpResponse {
+                assertTrue("song.getDetails" in request.url)
+                requests++
+                delay(80)
+                return HttpResponse(200, emptyMap(), """{"songs":[$fixture]}""")
+            }
+        }
+        val api = JioApi(network, Settings())
+        val metadata = async { JioMetadata(api).resolve(MetadataRequest(identity, MetadataDocument(identity))) }
+        val playback = async { JioAudio(api).resolve(AudioQuery(identity, "desktop")) }
+        assertEquals(locator.replace("_96", "_320"), playback.await().stream?.locator)
+        assertEquals(JsonPrimitive("No Idea"), metadata.await()?.fields?.get("title"))
+        assertEquals(1, requests)
+    }
+
+    @Test
+    fun coldMatchWithAnIdButNoMediaFetchesSongDetailsOnce() = runTest {
+        val fixture = song()
+        val searchHit = JsonObject(fixture + ("more_info" to JsonObject(mapOf("music" to JsonPrimitive("Don Toliver")))))
+        val requests = mutableListOf<String>()
+        val network = object : PluginNetwork {
+            override suspend fun request(request: HttpRequest): HttpResponse {
+                requests += request.url
+                return if ("search.getResults" in request.url) {
+                    HttpResponse(200, emptyMap(), """{"results":[$searchHit]}""")
+                } else {
+                    assertTrue("song.getDetails" in request.url)
+                    HttpResponse(200, emptyMap(), """{"songs":[$fixture]}""")
+                }
+            }
+        }
+        val track = JsonObject(mapOf("title" to JsonPrimitive("No Idea"), "artist" to JsonPrimitive("Don Toliver")))
+        val query = AudioQuery(TrackIdentity("youtube:foreign"), "desktop", configuration = JsonObject(mapOf("track" to track)))
+        val audio = JioAudio(JioApi(network, Settings()))
+        assertEquals(locator.replace("_96", "_320"), audio.resolve(query).stream?.locator)
+        assertEquals(locator.replace("_96", "_320"), audio.resolve(query).stream?.locator)
+        assertEquals(2, requests.size)
+    }
 
     @Test
     fun searchShortCircuitsIsrcQueriesAndSkipsAutocompleteWhenSongsSucceed() =

@@ -159,7 +159,7 @@ globalThis.plugin = {
       }
     });
     host.audioSource('jiosaavn.audio',{transports:['DIRECT'],requirements:['audio:track-metadata']},async request => {
-      const previews = await host.settings.get('previewEnabled');
+      const previews = () => host.settings.get('previewEnabled');
       if (catalogId(request.identity)) return resolveSongStream(await song(request.identity),request.quality,previews);
       const trackMeta = request.configuration?.track;
       if (!trackMeta) return {error:{code:'IDENTITY_REQUIRED'}};

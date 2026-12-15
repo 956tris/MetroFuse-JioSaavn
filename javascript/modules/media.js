@@ -7,7 +7,6 @@ const IP = [58,50,42,34,26,18,10,2,60,52,44,36,28,20,12,4,62,54,46,38,30,22,14,6
 const FP = [40,8,48,16,56,24,64,32,39,7,47,15,55,23,63,31,38,6,46,14,54,22,62,30,37,5,45,13,53,21,61,29,36,4,44,12,52,20,60,28,35,3,43,11,51,19,59,27,34,2,42,10,50,18,58,26,33,1,41,9,49,17,57,25];
 const PC1 = [57,49,41,33,25,17,9,1,58,50,42,34,26,18,10,2,59,51,43,35,27,19,11,3,60,52,44,36,63,55,47,39,31,23,15,7,62,54,46,38,30,22,14,6,61,53,45,37,29,21,13,5,28,20,12,4];
 const PC2 = [14,17,11,24,1,5,3,28,15,6,21,10,23,19,12,4,26,8,16,7,27,20,13,2,41,52,31,37,47,55,30,40,51,45,33,48,44,49,39,56,34,53,46,42,50,36,29,32];
-const E = [32,1,2,3,4,5,4,5,6,7,8,9,8,9,10,11,12,13,12,13,14,15,16,17,16,17,18,19,20,21,20,21,22,23,24,25,24,25,26,27,28,29,28,29,30,31,32,1];
 const P = [16,7,20,21,29,12,28,17,1,15,23,26,5,18,31,10,2,8,24,14,32,27,3,9,19,13,30,6,22,11,4,25];
 const S = [
   [14,4,13,1,2,15,11,8,3,10,6,12,5,9,0,7,0,15,7,4,14,2,13,1,10,6,12,11,9,5,3,8,4,1,14,8,13,6,2,11,15,12,9,7,3,10,5,0,15,12,8,2,4,9,1,7,5,11,3,14,10,0,6,13],
@@ -21,13 +20,22 @@ const S = [
 ];
 const permute = (bits, table) => table.map(position => bits[position - 1]);
 const byteBits = bytes => bytes.flatMap(byte => Array.from({length:8},(_,index) => (byte >>> (7-index)) & 1));
+// Fuse each S-box with its contribution to permutation P. The round then
+// expands the right word in six-bit groups without allocating bit arrays.
+const roundTables = S.map((box, index) => Int32Array.from({length:64}, (_, six) => {
+  const row = ((six & 32) >>> 4) | (six & 1);
+  const column = (six >>> 1) & 15;
+  const nibble = box[row * 16 + column] << (28 - index * 4);
+  return P.reduce((word, bit) => (word << 1) | ((nibble >>> (32 - bit)) & 1), 0);
+}));
 const keyBits = permute(byteBits(Array.from('38346591',character => character.charCodeAt(0))),PC1);
 const keys = [];
 let leftKey = keyBits.slice(0,28), rightKey = keyBits.slice(28);
 for (const shift of [1,1,2,2,2,2,2,2,1,2,2,2,2,2,2,1]) {
   leftKey = leftKey.slice(shift).concat(leftKey.slice(0,shift));
   rightKey = rightKey.slice(shift).concat(rightKey.slice(0,shift));
-  keys.unshift(permute(leftKey.concat(rightKey),PC2));
+  const bits = permute(leftKey.concat(rightKey),PC2);
+  keys.unshift(roundTables.map((_, box) => bits.slice(box * 6, box * 6 + 6).reduce((word, bit) => (word << 1) | bit, 0)));
 }
 
 function decodeBase64(value) {
@@ -46,32 +54,46 @@ function decodeBase64(value) {
   return bytes.length % 8 === 0 ? bytes : null;
 }
 
+function permutedWord(bytes, offset, positions, start) {
+  let word = 0;
+  for (let index = start; index < start + 32; index++) {
+    const bit = positions[index] - 1;
+    word = (word << 1) | ((bytes[offset + (bit >>> 3)] >>> (7 - (bit & 7))) & 1);
+  }
+  return word;
+}
+
 export function decryptMediaUrl(encrypted) {
   const input = decodeBase64(encrypted);
   if (!input) return null;
-  const output = [];
+  const output = new Uint8Array(input.length);
+  const block = new Uint8Array(8);
   for (let offset = 0; offset < input.length; offset += 8) {
-    const bits = permute(byteBits(input.slice(offset,offset+8)),IP);
-    let left = bits.slice(0,32), right = bits.slice(32);
+    let left = permutedWord(input, offset, IP, 0);
+    let right = permutedWord(input, offset, IP, 32);
     for (const key of keys) {
-      const expanded = permute(right,E).map((bit,index) => bit ^ key[index]);
-      const substituted = [];
+      let expanded = (right >>> 1) | (right << 31);
+      let next = left;
       for (let box = 0; box < 8; box++) {
-        const six = expanded.slice(box*6,box*6+6);
-        const row = six[0]*2 + six[5], column = six[1]*8 + six[2]*4 + six[3]*2 + six[4];
-        const value = S[box][row*16+column];
-        for (let bit = 3; bit >= 0; bit--) substituted.push((value>>>bit)&1);
+        next ^= roundTables[box][(expanded >>> 26) ^ key[box]];
+        expanded = (expanded << 4) | (expanded >>> 28);
       }
-      const next = permute(substituted,P).map((bit,index) => bit ^ left[index]);
-      left = right; right = next;
+      left = right;
+      right = next;
     }
-    const plain = permute(right.concat(left),FP);
-    for (let index = 0; index < plain.length; index += 8)
-      output.push(plain.slice(index,index+8).reduce((value,bit) => value*2+bit,0));
+    for (let index = 0; index < 4; index++) {
+      const shift = 24 - index * 8;
+      block[index] = right >>> shift;
+      block[index + 4] = left >>> shift;
+    }
+    for (let half = 0; half < 8; half += 4) {
+      const plain = permutedWord(block, 0, FP, half * 8);
+      for (let index = 0; index < 4; index++) output[offset + half + index] = plain >>> (24 - index * 8);
+    }
   }
   const padding = output[output.length-1];
   if (padding < 1 || padding > 8 || !output.slice(-padding).every(byte => byte === padding)) return null;
-  const bytes = output.slice(0,-padding);
+  const bytes = output.subarray(0,-padding);
   if (!bytes.every(byte => byte >= 32 && byte < 127)) return null;
   const url = String.fromCharCode(...bytes).trim().replace(/^http:\/\//i,'https://');
   return /^https:\/\/(?:[A-Za-z0-9-]+\.)*saavncdn\.com\/[A-Za-z0-9_./%?=&+~-]+$/i.test(url) ? url : null;
@@ -101,16 +123,17 @@ export function fullSongStream(song, quality = {}) {
     attributes:{provider:'jiosaavn',content:'full song',trackId:track.id,resolvedMediaId:track.id}}};
 }
 
-export function resolveSongStream(song, quality = {}, previews = true) {
+export async function resolveSongStream(song, quality = {}, previews) {
   const full = fullSongStream(song,quality);
-  if (full.stream || quality.lossless || full.error?.code === 'QUALITY_UNAVAILABLE') return full;
-  const preview = previewStream(song,previews);
+  if (full.stream || quality.lossless || full.error?.code === 'QUALITY_UNAVAILABLE' || !song?.more_info?.vlink) return full;
+  const preview = previewStream(song,await previews());
   return preview.stream ? {stream:{...preview.stream,attributes:{...preview.stream.attributes,resolvedMediaId:preview.stream.attributes.trackId}}} : full;
 }
 
 const NOISE_RE = /(?:\s*[-–—|]\s*|\s+)(?:official(?:\s+music)?\s+(?:audio|video)|lyric(?:s)?(?:\s+video)?|visuali[sz]er|(?:\d{4}\s+)?remaster(?:ed)?(?:\s+\d{4})?)\s*$/i;
 const FEAT_RE = /\b(?:feat\.?|ft\.?|featuring)\s+.*$/i;
 const RECORDING_VER_RE = /\b(live|remix|acoustic|instrumental|karaoke|cover|demo|mashup|radio\s+edit)\b/gi;
+const HAS_RECORDING_VER_RE = new RegExp(RECORDING_VER_RE.source, 'i');
 const SPEED_VER_RE = /\b(sped\s*up|speed\s*up|slowed|nightcore)\b/i;
 
 function normalizeText(value) {
@@ -122,7 +145,7 @@ function cleanTitleText(value) {
   return String(value ?? '')
     .replace(/\(([^)]*)\)|\[([^]]*)]/g, (full, a, b) => {
       const inner = a || b || '';
-      return (NOISE_RE.test(' ' + inner) || RECORDING_VER_RE.test(inner) || FEAT_RE.test(inner) || SPEED_VER_RE.test(inner)) ? ' ' : full;
+      return (NOISE_RE.test(' ' + inner) || HAS_RECORDING_VER_RE.test(inner) || FEAT_RE.test(inner) || SPEED_VER_RE.test(inner)) ? ' ' : full;
     })
     .replace(NOISE_RE, ' ').replace(FEAT_RE, ' ').replace(/\s+/g, ' ').trim();
 }
@@ -148,6 +171,7 @@ export function matchSongCandidate(meta, candidates) {
   if (!wantedTitle) return null;
   const wantedArtistTokens = new Set(normalizeText(meta?.artist).replace(/\b(?:feat|ft|featuring|and)\b/g, ' ').split(' ').filter(Boolean));
   const wantedDuration = Number(meta?.durationMillis ?? 0);
+  const wantedTokens = new Set(wantedTitle.split(' '));
   const wantedVersions = versionsOf(meta?.title);
   const versionedSource = SPEED_VER_RE.test(String(meta?.title ?? ''));
   let best = null, bestScore = -1;
@@ -158,7 +182,6 @@ export function matchSongCandidate(meta, candidates) {
     if (!candTitle) continue;
     const exactTitle = wantedTitle === candTitle;
     const candTokens = new Set(candTitle.split(' ').filter(Boolean));
-    const wantedTokens = new Set(wantedTitle.split(' ').filter(Boolean));
     const titleCov = [...candTokens].filter(t => wantedTokens.has(t)).length / Math.max(1, candTokens.size);
     const revTitleCov = [...wantedTokens].filter(t => candTokens.has(t)).length / Math.max(1, wantedTokens.size);
     const candArtistTokens = new Set(normalizeText(song.artist).replace(/\b(?:feat|ft|featuring|and)\b/g, ' ').split(' ').filter(Boolean));
