@@ -233,6 +233,86 @@ class JioSaavnTest {
             assertEquals("NO_MATCH", missed.error?.code)
         }
 
+    private fun compactAudioQuery() = AudioQuery(
+        TrackIdentity("youtube:foreign"),
+        "desktop",
+        configuration = JsonObject(mapOf("track" to JsonObject(mapOf(
+            "title" to JsonPrimitive("No Idea"),
+            "artist" to JsonPrimitive("Don Toliver"),
+            "album" to JsonPrimitive("HEAVEN OR HELL"),
+            "durationMillis" to JsonPrimitive(153000),
+        )))),
+    )
+
+    @Test
+    @OptIn(ExperimentalCoroutinesApi::class)
+    fun compactColdSearchReturnsFullAudioInOneRequest() = runTest {
+        val fixture = song()
+        val malformed = JsonObject(song("https://unknown.invalid/fixture_96.mp4") + ("id" to JsonPrimitive("wrong_1")))
+        val requests = mutableListOf<String>()
+        val network = object : PluginNetwork {
+            override suspend fun request(request: HttpRequest): HttpResponse {
+                requests += request.url
+                delay(45)
+                return HttpResponse(200, emptyMap(), """{"results":[$malformed,$fixture]}""")
+            }
+        }
+        val result = JioAudio(JioApi(network, Settings())).resolve(compactAudioQuery())
+        assertEquals(locator.replace("_96", "_320"), result.stream?.locator)
+        assertEquals("jiosaavn:track:western_1", result.stream?.attributes?.get("resolvedMediaId"))
+        assertEquals(45L, testScheduler.currentTime)
+        assertTrue("__call=search.getResults" in requests.single() && "&n=4&" in requests.single())
+    }
+
+    @Test
+    fun compactSearchUsesWideSearchForDifferentRecordingMetadata() = runTest {
+        val fixture = song()
+        val metadata = fixture.obj("more_info")
+        val mistakes = listOf(
+            JsonObject(fixture + ("title" to JsonPrimitive("No Idea (Live)"))),
+            JsonObject(fixture + ("more_info" to JsonObject(metadata + ("album" to JsonPrimitive("Other album"))))),
+            JsonObject(fixture + ("more_info" to JsonObject(metadata + ("duration" to JsonPrimitive("159"))))),
+            JsonObject(fixture + ("primary_artists" to JsonPrimitive("Someone Else"))),
+        )
+        for (mistake in mistakes) {
+            val requests = mutableListOf<String>()
+            val network = object : PluginNetwork {
+                override suspend fun request(request: HttpRequest): HttpResponse {
+                    requests += request.url
+                    val candidate = if ("&n=4&" in request.url) mistake else fixture
+                    return HttpResponse(200, emptyMap(), """{"results":[$candidate]}""")
+                }
+            }
+            assertNotNull(JioAudio(JioApi(network, Settings())).resolve(compactAudioQuery()).stream)
+            assertEquals(2, requests.size)
+            assertTrue("&n=4&" in requests[0] && "&n=8&" in requests[1])
+        }
+    }
+
+    @Test
+    @OptIn(ExperimentalCoroutinesApi::class)
+    fun stalledCompactSearchDoesNotBlockTheWiderResults() = runTest {
+        val fixture = song()
+        var compactFinished = false
+        val network = object : PluginNetwork {
+            override suspend fun request(request: HttpRequest): HttpResponse {
+                if ("&n=4&" in request.url) {
+                    try {
+                        delay(1500)
+                        return HttpResponse(200, emptyMap(), """{"results":[]}""")
+                    } finally {
+                        compactFinished = true
+                    }
+                }
+                delay(80)
+                return HttpResponse(200, emptyMap(), """{"results":[$fixture]}""")
+            }
+        }
+        assertNotNull(JioAudio(JioApi(network, Settings())).resolve(compactAudioQuery()).stream)
+        assertEquals(200L, testScheduler.currentTime)
+        assertTrue(compactFinished)
+    }
+
     @Test
     @OptIn(ExperimentalCoroutinesApi::class)
     fun coldNativeAudioUsesOneRequestForEveryBitrate() = runTest {
@@ -252,7 +332,8 @@ class JioSaavnTest {
             assertTrue(requests.isEmpty())
 
             val start = testScheduler.currentTime
-            val result = audio.resolve(AudioQuery(identity, "android", QualityPreference(maxBitrate = bitrate)))
+            val matchedIdentity = TrackIdentity("youtube:foreign", mapOf("jiosaavn" to "western_1"))
+            val result = audio.resolve(AudioQuery(matchedIdentity, "android", QualityPreference(maxBitrate = bitrate)))
             assertEquals(bitrate, result.stream?.bitrate)
             assertEquals(locator.replace("_96", "_${bitrate / 1000}"), result.stream?.locator)
             assertTrue("song.getDetails" in requests.single().url)

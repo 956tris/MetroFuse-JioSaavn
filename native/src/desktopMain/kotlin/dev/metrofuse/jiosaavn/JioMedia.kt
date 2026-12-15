@@ -68,6 +68,13 @@ internal object JioMedia {
         return bytes
     }
 
+    fun hasMedia(song: JsonObject): Boolean =
+        !(song.text("encrypted_media_url") ?: song.obj("more_info").text("encrypted_media_url")).isNullOrBlank()
+
+    fun hasFullLocator(song: JsonObject): Boolean =
+        decrypt(song.text("encrypted_media_url") ?: song.obj("more_info").text("encrypted_media_url"))
+            ?.let(marker::containsMatchIn) == true
+
     fun unsupportedQuality(quality: QualityPreference): AudioResult? = when {
         quality.lossless -> error("LOSSLESS_UNAVAILABLE")
         (quality.maxBitrate ?: Int.MAX_VALUE) < bitrates.last() -> error("QUALITY_UNAVAILABLE")

@@ -12,6 +12,8 @@ parser.add_argument('--check-source', action='store_true', help='Compare MFP pay
 parser.add_argument('--write-checksums', action='store_true', help='Write SHA256SUMS after package validation.')
 args = parser.parse_args()
 artifacts = args.directory.resolve()
+version = json.loads((root / 'native' / 'manifest.json').read_bytes())['version']
+assert json.loads((root / 'javascript' / 'manifest.json').read_bytes())['version'] == version, 'Source manifest versions differ'
 for extension in ['jar', 'apk', 'mfp']:
     path = artifacts / ('jiosaavn.' + extension)
     with zipfile.ZipFile(path) as archive:
@@ -19,7 +21,7 @@ for extension in ['jar', 'apk', 'mfp']:
         assert all(chr(92) not in name for name in archive.namelist()), 'Non-portable ZIP paths'
         manifest_path = 'assets/metrofuse/manifest.json' if extension == 'apk' else 'manifest.json'
         manifest = json.loads(archive.read(manifest_path))
-        assert manifest['id'] == 'metrofuse.jiosaavn' and manifest['version'] == '1.3.0'
+        assert manifest['id'] == 'metrofuse.jiosaavn' and manifest['version'] == version
         assert manifest['api'] == '1.1.0' and 'home' in manifest['capabilities']
         assert {'search', 'catalog'} <= set(manifest['capabilities'])
         if extension == 'mfp':

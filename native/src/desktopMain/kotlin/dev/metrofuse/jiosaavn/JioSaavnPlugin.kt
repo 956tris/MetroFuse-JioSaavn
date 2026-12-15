@@ -32,6 +32,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.selects.select
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -73,6 +74,9 @@ internal suspend fun <T> available(block: suspend () -> T): Result<T> =
 // Older API 1.1.0 SDK builds do not export the capability constant.
 private const val AUDIO_TRACK_METADATA = "audio:track-metadata"
 private const val SONG_CACHE_TTL_MS = 15 * 60_000L
+private const val COMPACT_SEARCH_HEAD_START_MS = 120L
+private const val COMPACT_SEARCH_LIMIT = 4
+private const val FULL_SEARCH_LIMIT = 8
 
 private class SongLookup<Key : Any>(private val limit: Int) {
     private data class Entry(val value: JsonObject, val expiresAt: Long)
@@ -178,7 +182,7 @@ internal class JioApi(
     }
 
     private fun remember(value: JsonObject, regionalCatalog: Boolean) {
-        if ((value.text("encrypted_media_url") ?: value.obj("more_info").text("encrypted_media_url")).isNullOrBlank()) return
+        if (!JioMedia.hasMedia(value)) return
         val id = JioCatalog.songId(value) ?: return
         songs.remember(regionalCatalog to id, value)
     }
@@ -233,41 +237,73 @@ internal class JioApi(
         val regionalCatalog = enabled("regionalCatalog")
         return matches.get(regionalCatalog to meta) {
             val queries = JioTrackMatcher.searchQueries(meta)
-            suspend fun find(query: String): JsonObject? {
-                val candidates = call(
-                    "search.getResults",
-                    mapOf("q" to query, "n" to "8", "p" to "1"),
-                    regionalCatalog,
-                    timeoutMs = 4500,
-                )["results"].objects()
-                return JioTrackMatcher.bestMatch(meta, candidates)
+            val primary = queries.firstOrNull() ?: return@get null
+            val result = if (JioTrackMatcher.canUseCompactSearch(meta)) {
+                coroutineScope {
+                    val compact = async(start = CoroutineStart.UNDISPATCHED) {
+                        // Autocomplete can omit the audio locator. Song search can return it in the same response.
+                        val match = available {
+                            JioTrackMatcher.compactMatch(meta, search(primary, COMPACT_SEARCH_LIMIT, regionalCatalog))
+                        }.getOrNull()
+                        Result.success(match)
+                    }
+                    withTimeoutOrNull(COMPACT_SEARCH_HEAD_START_MS) { compact.await() }?.getOrNull()?.let {
+                        return@coroutineScope it
+                    }
+                    if (compact.isCompleted) return@coroutineScope fullSearch(meta, queries, regionalCatalog)
+                    val full = async { available { fullSearch(meta, queries, regionalCatalog) } }
+                    firstMatch(compact, full)
+                }
+            } else {
+                fullSearch(meta, queries, regionalCatalog)
             }
-
-            val primaryQuery = queries.firstOrNull() ?: return@get null
-            val fallbackQuery = queries.getOrNull(1)
-            val matched = if (fallbackQuery == null) {
-                find(primaryQuery)
-            } else coroutineScope {
-                val primary = async(start = CoroutineStart.UNDISPATCHED) { available { find(primaryQuery) } }
-                if (primary.isCompleted) primary.await().getOrNull()?.let { return@coroutineScope it }
-                val fallback = async { available { find(fallbackQuery) } }
-                val (finished, other) = select<Pair<Result<JsonObject?>, Deferred<Result<JsonObject?>>>> {
-                    primary.onAwait { it to fallback }
-                    fallback.onAwait { it to primary }
-                }
-                finished.getOrNull()?.let {
-                    other.cancel()
-                    return@coroutineScope it
-                }
-                other.await().getOrNull() ?: run {
-                    // Keep upstream failures distinct from a completed search with no match.
-                    primary.await().getOrThrow()
-                    fallback.await().getOrThrow()
-                }
-            }
-            if (matched != null) remember(matched, regionalCatalog)
-            matched
+            if (result != null) remember(result, regionalCatalog)
+            result
         }
+    }
+
+    private suspend fun search(query: String, limit: Int, regionalCatalog: Boolean): List<JsonObject> =
+        call(
+            "search.getResults",
+            mapOf("q" to query, "n" to limit.toString(), "p" to "1"),
+            regionalCatalog,
+            timeoutMs = 4500,
+        )["results"].objects()
+
+    private suspend fun fullSearch(
+        meta: JioTrackMatcher.TrackMeta,
+        queries: List<String>,
+        regionalCatalog: Boolean,
+    ): JsonObject? {
+        suspend fun find(query: String) =
+            JioTrackMatcher.bestMatch(meta, search(query, FULL_SEARCH_LIMIT, regionalCatalog))
+
+        val primary = queries.first()
+        val alternate = queries.getOrNull(1) ?: return find(primary)
+        return coroutineScope {
+            val first = async(start = CoroutineStart.UNDISPATCHED) { available { find(primary) } }
+            if (first.isCompleted) first.await().getOrNull()?.let { return@coroutineScope it }
+            val second = async { available { find(alternate) } }
+            firstMatch(first, second)
+        }
+    }
+
+    private suspend fun firstMatch(
+        first: Deferred<Result<JsonObject?>>,
+        second: Deferred<Result<JsonObject?>>,
+    ): JsonObject? {
+        val (finished, other) = select<Pair<Result<JsonObject?>, Deferred<Result<JsonObject?>>>> {
+            first.onAwait { it to second }
+            second.onAwait { it to first }
+        }
+        finished.getOrNull()?.let {
+            other.cancel()
+            return it
+        }
+        other.await().getOrNull()?.let { return it }
+        // Keep an upstream failure distinct from a completed search with no match.
+        first.await().getOrThrow()
+        return second.await().getOrThrow()
     }
 
     fun clear() {

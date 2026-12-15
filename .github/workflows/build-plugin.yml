@@ -58,3 +58,56 @@ jobs:
             build/plugin-examples/jiosaavn.mfp
             build/plugin-examples/SHA256SUMS
           if-no-files-found: error
+
+  release:
+    if: >-
+      github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+      startsWith(github.event.head_commit.message, 'release: JioSaavn ')
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    concurrency:
+      group: jiosaavn-release
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@70fc10c6e5e1ce46ad2ea6f2b72d43f7d47b13c3 # v8.0.0
+        with:
+          name: jiosaavn-plugin
+          path: build/plugin-examples
+      - name: Publish verified plugin packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 tooling/verify.py --check-source
+          version="$(jq -er '.version | select(test("^[0-9]+[.][0-9]+[.][0-9]+$"))' native/manifest.json)"
+          tag="v$version"
+          if [[ "$(git log -1 --format=%s)" != "release: JioSaavn $version" ]]; then
+            echo "Release commit and plugin manifest versions differ" >&2
+            exit 1
+          fi
+          tag_commit="$(gh api "repos/$GITHUB_REPOSITORY/commits/$tag" --jq .sha 2>/dev/null || true)"
+          if [[ -n "$tag_commit" && "$tag_commit" != "$GITHUB_SHA" ]]; then
+            echo "Release tag $tag already points to $tag_commit" >&2
+            exit 1
+          fi
+          notes="$(git log -1 --format=%b)"
+          cd build/plugin-examples
+          assets=(jiosaavn.jar jiosaavn.apk jiosaavn.mfp SHA256SUMS)
+          release="$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft,targetCommitish,assets 2>/dev/null || true)"
+          if [[ -z "$release" ]]; then
+            gh release create "$tag" "${assets[@]}" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+              --title "JioSaavn $version" --notes "$notes" --generate-notes
+          elif jq -e '.isDraft' <<<"$release" >/dev/null; then
+            draft_target="$(jq -r '.targetCommitish' <<<"$release")"
+            [[ "${tag_commit:-$draft_target}" == "$GITHUB_SHA" ]]
+            gh release upload "$tag" "${assets[@]}" --repo "$GITHUB_REPOSITORY" --clobber
+            gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false
+          else
+            [[ "$tag_commit" == "$GITHUB_SHA" ]]
+            jq -e '([.assets[].name] | sort) == ["SHA256SUMS","jiosaavn.apk","jiosaavn.jar","jiosaavn.mfp"]' <<<"$release" >/dev/null
+          fi

@@ -11,6 +11,7 @@ import kotlin.math.abs
 
 internal object JioTrackMatcher {
     private const val MIN_TOKEN_COVERAGE = 0.8
+    private const val COMPACT_DURATION_TOLERANCE_MS = 3_000L
     private const val MAX_DURATION_DIFFERENCE_MS = 45_000L
     private const val MAX_DURATION_DIFFERENCE_RATIO = 0.25
 
@@ -34,6 +35,7 @@ internal object JioTrackMatcher {
             """\b(live|remix|acoustic|instrumental|karaoke|cover|demo|mashup|radio\s+edit)\b""",
             RegexOption.IGNORE_CASE,
         )
+    private val remaster = Regex("""\bremaster(?:ed)?\b""", RegexOption.IGNORE_CASE)
     private val speedVersion = Regex("""\b(sped\s*up|speed\s*up|slowed|nightcore)\b""", RegexOption.IGNORE_CASE)
     private val titleSeparator = Regex("""\s+[-–—|]\s+""")
     private val recordingSuffix =
@@ -81,6 +83,34 @@ internal object JioTrackMatcher {
             .distinctBy { it.lowercase(Locale.ROOT) }
             .take(2)
     }
+
+    fun canUseCompactSearch(meta: TrackMeta): Boolean =
+        meta.durationMs > 0 && meta.artist.isNotBlank() && !isVersioned(meta.title)
+
+    fun compactMatch(meta: TrackMeta, candidates: List<JsonObject>): JsonObject? {
+        val credit = titleArtistCredit(meta.title)
+        val title = normalizeTitle(credit?.title ?: meta.title)
+        val artists = normalizeArtist(credit?.artist ?: meta.artist).tokens()
+        if (title.isEmpty() || artists.isEmpty()) return null
+        val album = normalize(meta.album)
+        return candidates.asSequence()
+            .filter(JioMedia::hasMedia)
+            .mapNotNull { raw ->
+                val candidate = JioCatalog.song(raw) ?: return@mapNotNull null
+                val difference = abs(meta.durationMs - candidate.duration)
+                if (candidate.duration <= 0 || difference > COMPACT_DURATION_TOLERANCE_MS ||
+                    normalizeTitle(candidate.title) != title || isVersioned(candidate.title) ||
+                    normalizeArtist(candidate.artist).tokens() != artists ||
+                    (album.isNotEmpty() && normalize(candidate.album) != album)
+                ) return@mapNotNull null
+                raw to difference
+            }
+            .sortedBy { it.second }
+            .firstOrNull { JioMedia.hasFullLocator(it.first) }?.first
+    }
+
+    private fun isVersioned(title: String): Boolean =
+        versions(title).isNotEmpty() || speedVersion.containsMatchIn(title) || remaster.containsMatchIn(title)
 
     fun bestMatch(
         meta: TrackMeta,
@@ -150,8 +180,7 @@ internal object JioTrackMatcher {
             }
         val durationScore = difference?.let { 30 - (it / 1000).coerceAtMost(30).toInt() } ?: 0
         val albumBonus = if (wanted.album != null && wanted.album == normalize(candidate.album)) 10 else 0
-        val playable = !(raw.text("encrypted_media_url") ?: raw.obj("more_info").text("encrypted_media_url")).isNullOrBlank()
-        val playableBonus = if (playable) 50 else 0
+        val playableBonus = if (JioMedia.hasMedia(raw)) 50 else 0
         val speedScore = if (wanted.speedVersion && !candidateSpeedVersion) -80 else 0
         return base + durationScore + albumBonus + playableBonus + speedScore
     }
